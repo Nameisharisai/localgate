@@ -610,6 +610,43 @@ def test_serve_shares_by_default_and_local_keeps_it_here(fresh, monkeypatch):
     assert [s["host"] for s in started] == ["0.0.0.0", "127.0.0.1"]
 
 
+@pytest.mark.parametrize(
+    ("options", "expected_proxy_headers", "expected_ips"),
+    [
+        ([], False, None),
+        (["--no-proxy-headers"], False, None),
+        (["--proxy-headers"], True, None),
+        (["--proxy-headers", "--forwarded-allow-ips", "127.0.0.1"], True, "127.0.0.1"),
+    ],
+)
+@pytest.mark.parametrize("mode", [[], ["--reload"], ["--workers", "2"]])
+def test_serve_proxy_headers(
+    fresh, monkeypatch, options, expected_proxy_headers, expected_ips, mode
+):
+    started: list[dict] = []
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: started.append(kwargs))
+    with mock.patch.dict(os.environ):
+        result = runner.invoke(app, ["serve", "--local", *options, *mode])
+    assert result.exit_code == 0, result.output
+    (kwargs,) = started
+    assert kwargs["proxy_headers"] is expected_proxy_headers
+    if expected_ips is None:
+        assert "forwarded_allow_ips" not in kwargs
+    else:
+        assert kwargs["forwarded_allow_ips"] == expected_ips
+
+
+@pytest.mark.parametrize("options", [[], ["--no-proxy-headers"]])
+def test_serve_forwarded_ips_requires_proxy_headers(monkeypatch, options):
+    def unexpected_setup():
+        pytest.fail("Invalid options must be rejected before setup")
+
+    monkeypatch.setattr("localgate.cli._ensure_admin_key", unexpected_setup)
+    result = runner.invoke(app, ["serve", *options, "--forwarded-allow-ips", "127.0.0.1"])
+    assert result.exit_code == 2, result.output
+    assert "--forwarded-allow-ips requires --proxy-headers" in unstyle(result.output)
+
+
 def test_an_explicit_host_setting_is_respected(fresh, monkeypatch):
     started: list[dict] = []
     monkeypatch.setenv("LOCALGATE_HOST", "127.0.0.1")
@@ -619,7 +656,10 @@ def test_an_explicit_host_setting_is_respected(fresh, monkeypatch):
 
 
 def test_serve_public_opens_a_tunnel_and_tells_the_app(fresh, monkeypatch):
+    from starlette.requests import Request
+
     from localgate import cli
+    from localgate.core.netinfo import is_internet_request, via_tunnel
 
     stopped: list[bool] = []
 
@@ -635,12 +675,24 @@ def test_serve_public_opens_a_tunnel_and_tells_the_app(fresh, monkeypatch):
         "localgate.cli.share_urls",
         lambda port, public_url=None: [{"label": "Public", "url": public_url}],
     )
-    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: seen.append(app.state.settings))
+    monkeypatch.setattr("uvicorn.run", lambda app, **kwargs: seen.append((app, kwargs)))
     result = runner.invoke(app, ["serve", "--public"])
     assert result.exit_code == 0, result.output
     assert "https://quiet-forest.trycloudflare.com/v1" in result.stdout
-    assert seen[0].public_url == "https://quiet-forest.trycloudflare.com"
-    assert seen[0].behind_tunnel is True
+    ((application, kwargs),) = seen
+    assert application.state.settings.public_url == "https://quiet-forest.trycloudflare.com"
+    assert application.state.settings.behind_tunnel is True
+    assert kwargs["proxy_headers"] is False
+    request = Request(
+        {
+            "type": "http",
+            "app": application,
+            "client": ("127.0.0.1", 12345),
+            "headers": [(b"cf-connecting-ip", b"203.0.113.9")],
+        }
+    )
+    assert via_tunnel(request)
+    assert is_internet_request(request)
     assert stopped == [True]  # the tunnel closes with the server
 
 
