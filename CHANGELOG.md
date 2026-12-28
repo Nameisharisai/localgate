@@ -8,6 +8,10 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- `serve` now disables Uvicorn proxy headers by default, including on loopback.
+  If you run behind a reverse proxy on the same machine, pass `--proxy-headers`.
+  `--forwarded-allow-ips` requires `--proxy-headers` and otherwise exits with code 2.
+
 - Fill in `tool_name` on native Ollama `/api/chat` tool results from the matching
   assistant `tool_calls` entry when the tool message omits `name`.
 
